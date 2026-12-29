@@ -40,7 +40,6 @@
 
 #if CONFIG_TDSP
 #include "tdsp_data_container.h"
-#define TDSP_DATA_CONTAINER_ADDR 0x5fff0c4c     // address of tdsp_data_container in tdsp ram, from xt-nm of the matching tdsp build
 #define TDSP_BLOCK_SIZE 127                     // (512 byte zephyr TWIM concat-buffer - 4 byte addr) / 4 B per word = 127 words per block
 #define TDSP_IMAGE_LOAD_ADDR 0x5FFF0000         // image base = start of DRAM0
 #define TDSP_ALTVEC_ADDR 0x5FFF8240             // sprungaddresse (program start)
@@ -51,7 +50,7 @@
 #define DS_INT_STATUS 0x40040310                // clear interrupt
 #define DS_INT_MASK 0x4004030C                  // clearing bit 16 lifts the interrupt mask. do this at the end of the ds config, else the tdsp crashes because no handler is registered
 #endif
-
+#define TDSP_DBG_ADDR 0x5fff0470  //tmp
 typedef uint32_t safe_load_params[FDSP_NUM_PARAMS];
 
 enum sl_address {
@@ -434,6 +433,7 @@ public:
     int tdsp_debug();
     int tdsp_data_container_write(tdsp_data_container &data_container);
     int tdsp_data_container_read(tdsp_data_container &data_container);
+    int tdsp_mem_read(uint32_t addr, uint8_t *buf, uint16_t len); //tmp
 #endif
 
 private:

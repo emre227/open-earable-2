@@ -13,12 +13,15 @@ LOG_MODULE_REGISTER(ADAU1860, 3);
 #include "Lark-fdsp.c"
 
 #if CONFIG_TDSP
+#include <zephyr/zbus/zbus.h>
 #include "Lark-tdsp.c"
 #include "channel_assignment.h"
 static tdsp_data_container tdsp_data{};
 #define HOST_OFFSET offsetof(tdsp_data_container, channel_select)
-extern const k_tid_t tdsp_src_id;
 extern const k_tid_t tdsp_monitor_id;
+extern const k_tid_t tdsp_imu_id;
+ZBUS_CHAN_DECLARE(sensor_chan);
+ZBUS_MSG_SUBSCRIBER_DEFINE(tdsp_imu_sub);
 #endif
 
 ADAU1860 dac(&I2C2);
@@ -411,9 +414,15 @@ int ADAU1860::setup_TDSP(){
         //configure audio port datasync
         tdsp_config_ds();
 
-        //start toggle thread
-        //k_thread_start(tdsp_src_id);
+        //start threads
         k_thread_start(tdsp_monitor_id);
+        int ret = zbus_chan_add_obs(&sensor_chan, &tdsp_imu_sub, ZBUS_ADD_OBS_TIMEOUT_MS);
+        if (ret) {
+                LOG_ERR("TDSP: IMU subscriber not added (%d)", ret);
+        } else {
+                k_thread_start(tdsp_imu_id);
+        }
+
         LOG_INF("setup_TDSP() done, TDSP running");
 
         return 0;
@@ -503,14 +512,14 @@ int ADAU1860::tdsp_data_container_write(tdsp_data_container &data_container){
         }
 
         data_container.time_stamp++;
-        writeReg(TDSP_DATA_CONTAINER_ADDR + HOST_OFFSET, (uint8_t*)&data_container + HOST_OFFSET , sizeof(data_container) - HOST_OFFSET);
+        writeReg(tdsp_data_container_addr + HOST_OFFSET, (uint8_t*)&data_container + HOST_OFFSET , sizeof(data_container) - HOST_OFFSET);
 
         return 0;
 }
 
 int ADAU1860::tdsp_data_container_read(tdsp_data_container &data_container){
         // read tdsp data container into local copy
-        bool success = readReg(TDSP_DATA_CONTAINER_ADDR, (uint8_t*) &data_container, HOST_OFFSET);
+        bool success = readReg(tdsp_data_container_addr, (uint8_t*) &data_container, HOST_OFFSET);
 
         if(!success){
                 return -1;
@@ -795,31 +804,15 @@ SHELL_CMD_REGISTER(dsp, &dsp_cmd, "Set DSP parameters", NULL);
 
 
 #if CONFIG_TDSP
-// temp: toggles HRTF source every 10 s
-#define TDSP_SRC_STACK 1024
-#define TDSP_SRC_PRIO  7
-
-static void tdsp_source_toggle(void *p1, void *p2, void *p3) {
-
-        for (;;) {
-                k_msleep(10000);
-                tdsp_data.source_select = !tdsp_data.source_select;
-                dac.tdsp_data_container_write(tdsp_data);
-        }
-}
-
-K_THREAD_DEFINE(tdsp_src_id, TDSP_SRC_STACK, tdsp_source_toggle,
-                NULL, NULL, NULL, TDSP_SRC_PRIO, 0, -1);
-#endif
-
-#if CONFIG_TDSP
+// debug function
 static void tdsp_monitor(void *p1, void *p2, void *p3)
 {
+    struct { uint32_t step_avg, step_max, isr_max, overrun_count,idx; } dbg; //tmp
     uint32_t c_prev = 0, t_prev = k_uptime_get_32();
     bool first = true;
 
     while (true) {
-        k_msleep(2000);
+        k_msleep(500);
 
         dac.tdsp_data_container_read(tdsp_data);
         uint32_t c = tdsp_data.isr_count;
@@ -827,11 +820,52 @@ static void tdsp_monitor(void *p1, void *p2, void *p3)
 
         if (!first) {
             uint32_t rate = (uint32_t)((uint64_t)(c - c_prev) * 1000u / (t - t_prev));
-            printk("TDSP isr: %u /s (soll 48000)\n", rate);
+            //printk("TDSP isr: %u /s (soll 48000)\n", rate);
+            dac.tdsp_mem_read(TDSP_DBG_ADDR, (uint8_t *)&dbg, sizeof(dbg)); //tm
+            printk("TDSP isr: %u /s | step avg %u max %u | isr max %u | idx %u\n", rate, dbg.step_avg, dbg.step_max, dbg.isr_max, dbg.idx); //tmp
+            printk("overrun count %u\n", dbg.overrun_count);
         }
         c_prev = c; t_prev = t; first = false;
     }
 }
 K_THREAD_DEFINE(tdsp_monitor_id, 1024, tdsp_monitor, NULL, NULL, NULL,
                 K_LOWEST_APPLICATION_THREAD_PRIO, 0, -1);
+
+static inline int32_t to_q16(float x) { return (int32_t)lrintf(x * 65536.0f); }
+
+static void tdsp_imu_thread(void *p1, void *p2, void *p3){
+
+        const struct zbus_channel *chan;
+        struct sensor_msg msg;
+        float imu_buf[9];                 // acc[3] m/s², gyro[3] °/s
+
+        while (true) {
+                if (zbus_sub_wait_msg(&tdsp_imu_sub, &chan, &msg, K_FOREVER) != 0) continue;
+                if (msg.data.id != ID_IMU) continue;
+
+                memcpy(imu_buf, msg.data.data, sizeof(imu_buf));
+
+                //printk("TDSP IMU: acc=(%.2f, %.2f, %.2f) m/s², gyro=(%.2f, %.2f, %.2f) °/s\n",
+                //       imu_buf[0], imu_buf[1], imu_buf[2],
+                //       imu_buf[3], imu_buf[4], imu_buf[5]);
+                       
+                tdsp_data.imu_x_acc  = to_q16(imu_buf[0]);
+                tdsp_data.imu_y_acc  = to_q16(imu_buf[1]);
+                tdsp_data.imu_z_acc  = to_q16(imu_buf[2]);
+                tdsp_data.imu_x_gyro = to_q16(imu_buf[3]);
+                tdsp_data.imu_y_gyro = to_q16(imu_buf[4]);
+                tdsp_data.imu_z_gyro = to_q16(imu_buf[5]);
+                tdsp_data.imu_time_us = (uint32_t)msg.data.time;
+
+                dac.tdsp_data_container_write(tdsp_data);
+        } 
+}
+
+K_THREAD_DEFINE(tdsp_imu_id, 1024, tdsp_imu_thread, NULL, NULL, NULL,
+                7, 0, -1);
+
+int ADAU1860::tdsp_mem_read(uint32_t addr, uint8_t *buf, uint16_t len) {
+        return readReg(addr, buf, len) ? 0 : -1;
+}
+
 #endif
